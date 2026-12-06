@@ -1,0 +1,134 @@
+name: Temporary Private RDP Session
+
+# Manual start only. No push/PR/fork triggers, so nobody else can start a session.
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Session length in hours (max 5.9)"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rdp-session
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    name: RDP over Tailscale
+    runs-on: windows-latest
+    timeout-minutes: 360   # hard 6h cap
+    env:
+      RDP_HOSTNAME: gha-rdp
+      RDP_USER: rdpuser
+    steps:
+      - name: Install Tailscale and connect (max 2 attempts)
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Secret TS_AUTHKEY is missing or empty."
+          }
+          $ts  = "C:\Program Files\Tailscale\tailscale.exe"
+          $msi = Join-Path $env:RUNNER_TEMP "tailscale.msi"
+          $ok  = $false
+          for ($i = 1; $i -le 2; $i++) {
+            try {
+              Write-Host "Setup attempt $i of 2"
+              if (-not (Test-Path $ts)) {
+                Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+                $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
+                if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode)" }
+              }
+              Start-Service Tailscale
+              & $ts up --auth-key="$env:TS_AUTHKEY" --hostname="$env:RDP_HOSTNAME" --unattended --accept-dns=false --timeout=90s
+              if ($LASTEXITCODE -ne 0) { throw "tailscale up exit code $LASTEXITCODE" }
+              $ok = $true
+              break
+            } catch {
+              Write-Host "Attempt $i failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $ok) { throw "Setup failed after 2 attempts. Stopping." }
+          Write-Host "Tailscale connected as '$env:RDP_HOSTNAME'."
+
+      - name: Configure RDP (Tailscale-only)
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Secret RDP_PASSWORD is missing or empty."
+          }
+          # Enable RDP with Network Level Authentication
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          # Disable built-in RDP rules, allow 3389 ONLY from the Tailscale range
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP Tailscale only' -Direction Inbound -Protocol TCP `
+            -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow -Profile Any | Out-Null
+
+          # Local RDP user
+          $user = $env:RDP_USER
+          $pw   = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $user -Password $pw
+          } else {
+            New-LocalUser -Name $user -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction SilentlyContinue
+          Write-Host "RDP configured for user '$user'."
+
+      - name: Verify (no addresses or secrets printed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          $state = (& $ts status --json | ConvertFrom-Json).BackendState
+          if ($state -ne 'Running') { throw "Tailscale state is '$state', expected 'Running'." }
+
+          $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          if (-not (Test-NetConnection -ComputerName $ip -Port 3389 -InformationLevel Quiet)) {
+            throw "RDP port 3389 is not reachable on the Tailscale interface."
+          }
+
+          # No enabled inbound rule may allow 3389 from anywhere
+          $open = Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow | Where-Object {
+            $pf = $_ | Get-NetFirewallPortFilter
+            $af = $_ | Get-NetFirewallAddressFilter
+            ($pf.LocalPort -contains '3389') -and ($af.RemoteAddress -contains 'Any')
+          }
+          if ($open) { throw "A firewall rule exposes 3389 to any address." }
+
+          Write-Host "VERIFIED: Tailscale Running, RDP reachable over Tailscale, 3389 not open publicly."
+          Write-Host "Connect to host '$env:RDP_HOSTNAME' (see your Tailscale admin console) as user '$env:RDP_USER'."
+
+      - name: Hold session open
+        shell: pwsh
+        env:
+          SESSION_HOURS: ${{ inputs.hours }}
+        run: |
+          $hours = 5.0
+          try { $hours = [double]$env:SESSION_HOURS } catch { }
+          if ($hours -le 0 -or $hours -gt 5.9) { $hours = 5.9 }
+          $end = (Get-Date).AddHours($hours)
+          Write-Host "Session open until $($end.ToUniversalTime().ToString('u')). Cancel the run to end it sooner."
+          while ((Get-Date) -lt $end) { Start-Sleep -Seconds 60 }
+
+      - name: Cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          if (Test-Path $ts) { & $ts logout }
