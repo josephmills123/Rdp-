@@ -114,6 +114,25 @@ jobs:
           Write-Host "VERIFIED: Tailscale Running, RDP reachable over Tailscale, 3389 not open publicly."
           Write-Host "Connect to host '$env:RDP_HOSTNAME' (see your Tailscale admin console) as user '$env:RDP_USER'."
 
+      - name: Install BlueStacks (best effort, never blocks RDP)
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $vt = (Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
+          $hv = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+          Write-Host "VirtualizationFirmwareEnabled=$vt HypervisorPresent=$hv"
+          if (-not $vt -and -not $hv) {
+            Write-Host "WARNING: no virtualization available on this runner. BlueStacks will likely not start."
+          }
+          choco install bluestacks -y --no-progress
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+            Write-Host "BlueStacks install failed (exit $LASTEXITCODE). RDP session continues without it."
+            exit 0
+          }
+          Write-Host "BlueStacks installed. In RDP: open BlueStacks Multi-instance Manager > New instance > Fresh > Nougat."
+
       - name: Hold session open
         shell: pwsh
         env:
