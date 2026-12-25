@@ -1,0 +1,89 @@
+name: MT5 Demo Session
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mt5-demo-session
+  cancel-in-progress: false
+
+jobs:
+  mt5:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+      MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+      MT5_SERVER: ${{ secrets.MT5_SERVER }}
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MetaTrader5 python package
+        shell: pwsh
+        run: python -m pip install MetaTrader5
+
+      - name: Install MetaTrader 5 terminal
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:TEMP "mt5setup.exe"
+          Invoke-WebRequest "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile $installer
+          $target = Join-Path $env:ProgramFiles "MetaTrader 5"
+          Start-Process -FilePath $installer -ArgumentList "/auto", "/path:$target" -Wait
+          $terminal = Join-Path $target "terminal64.exe"
+          if (-not (Test-Path $terminal)) {
+            $terminal = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Filter terminal64.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $terminal) { throw "MT5 terminal installation could not be verified" }
+          "MT5_TERMINAL_PATH=$terminal" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "MT5 terminal installed."
+
+      - name: Log in to broker demo account
+        shell: pwsh
+        run: |
+          @'
+          import os, time, MetaTrader5 as mt5
+
+          login = int(os.environ["MT5_LOGIN"])
+          password = os.environ["MT5_PASSWORD"]
+          server = os.environ["MT5_SERVER"]
+
+          ok = mt5.initialize(timeout=60000, login=login, password=password, server=server)
+          if not ok:
+              print("INIT FAILED:", mt5.last_error())
+              raise SystemExit(1)
+
+          term = mt5.terminal_info()
+          acct = mt5.account_info()
+          if acct is None:
+              print("LOGIN FAILED:", mt5.last_error())
+              raise SystemExit(1)
+
+          print("CONNECTED:", term.connected if term else None)
+          print("LOGIN:", acct.login)
+          print("SERVER:", acct.server)
+          print("NAME:", acct.name)
+          print("BALANCE:", acct.balance, acct.currency)
+          print("LEVERAGE:", acct.leverage)
+          print("TRADE_MODE:", acct.trade_mode)  # 0 demo, 1 contest, 2 real
+          print("TRADE_ALLOWED:", acct.trade_allowed)
+          print("SYMBOLS:", len(mt5.symbols_total()))
+
+          if acct.trade_mode != 0:
+              print("NOT A DEMO ACCOUNT - stopping")
+              raise SystemExit(1)
+
+          start = time.time()
+          while time.time() - start < 4.5 * 3600:
+              time.sleep(300)
+              a = mt5.account_info()
+              print("HEARTBEAT", time.strftime("%H:%M:%SZ", time.gmtime()),
+                    a.login if a else None, a.balance if a else None, flush=True)
+          mt5.shutdown()
+          '@ | Out-File -Encoding utf8 mt5_login.py
+          python mt5_login.py
