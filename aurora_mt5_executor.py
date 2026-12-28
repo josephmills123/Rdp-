@@ -328,10 +328,10 @@ def collect_account_telemetry():
 
 
 def post_callback(callback_url: str, token: str, body: dict):
-    clean_url = re.sub(r"[\\r\\n\\0]+", "", str(callback_url or "")).strip()
-    clean_token = re.sub(r"[\\r\\n\\0]+", "", str(token or "")).strip()
+    clean_url = re.sub(r"[\r\n\0]+", "", str(callback_url or "")).strip()
+    clean_token = re.sub(r"[\r\n\0]+", "", str(token or "")).strip()
     fallback_url = re.sub(
-        r"[\\r\\n\\0]+",
+        r"[\r\n\0]+",
         "",
         str(os.environ.get("AURORA_CALLBACK_URL") or "https://trade.eunknowntech.com/api/broker/github/callback"),
     ).strip()
@@ -686,8 +686,8 @@ def main() -> int:
     payload = load_payload()
     action = str(payload.get("event_action") or "ACCOUNT_SYNC").upper()
     idempotency_key = str(payload.get("idempotency_key") or f"ghrun_{os.environ.get('GITHUB_RUN_ID', int(time.time()))}")
-    callback_url = re.sub(r"[\\r\\n\\0]+", "", str(payload.get("callback_url") or os.environ.get("AURORA_CALLBACK_URL") or "https://trade.eunknowntech.com/api/broker/github/callback")).strip()
-    callback_token = re.sub(r"[\\r\\n\\0]+", "", str(os.environ.get("BRIDGE_CALLBACK_TOKEN") or "")).strip()
+    callback_url = re.sub(r"[\r\n\0]+", "", str(payload.get("callback_url") or os.environ.get("AURORA_CALLBACK_URL") or "https://trade.eunknowntech.com/api/broker/github/callback")).strip()
+    callback_token = re.sub(r"[\r\n\0]+", "", str(os.environ.get("BRIDGE_CALLBACK_TOKEN") or "")).strip()
     dry_run = bool(payload.get("dry_run", False)) or str(os.environ.get("MANUAL_DRY_RUN", "")).lower() == "true"
 
     raw_login_ovr = str(payload.get("mt5_login_override") or "").strip()
