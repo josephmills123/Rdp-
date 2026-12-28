@@ -1,0 +1,392 @@
+name: Aurora Trade MT5 Demo Auto-Bridge (aurora-mt5-demo-bridge.yml)
+
+on:
+  repository_dispatch:
+    types: [bot_trade_signal]
+  workflow_dispatch:
+    inputs:
+      trade_payload_json:
+        description: 'JSON RR+ trade payload from Aurora Trade'
+        required: false
+        type: string
+        default: '{"symbol":"XAUUSD","direction":"BUY","order_type":"MARKET_BUY","lot_size":0.01,"risk_percent":1.0,"strategy":"Manual Deriv Demo Live Trade","dry_run":false}'
+      dry_run:
+        description: 'Live Deriv Demo Auto-Trade is ON by default (false). Set true for dry-run check only.'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: aurora-mt5-bridge-${{ (github.event.client_payload.event_action || 'OPEN') == 'ACCOUNT_SYNC' && 'account-sync' || format('sym-{0}', github.event.client_payload.symbol || 'ALL') }}
+  cancel-in-progress: ${{ (github.event.client_payload.event_action || 'OPEN') == 'ACCOUNT_SYNC' }}
+
+permissions:
+  contents: read
+
+jobs:
+  watchdog-preflight:
+    name: Pre-Flight Runner Connection Watchdog (Linux 1x Credits)
+    if: ${{ (github.event.client_payload.event_action || 'OPEN') != 'ACCOUNT_SYNC' && (github.event.client_payload.event_action || 'OPEN') != 'CLOSE_ALL' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      proceed: ${{ steps.watchdog.outputs.proceed }}
+      skip_reason: ${{ steps.watchdog.outputs.skip_reason }}
+    steps:
+      - name: Validate MT5 secrets, payload geometry, AuroraTrade health & Deriv connectivity
+        id: watchdog
+        shell: python3 {0}
+        env:
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          AURORA_CALLBACK_URL: https://trade.eunknowntech.com/api/broker/github/callback
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          MANUAL_PAYLOAD_JSON: ${{ github.event.inputs.trade_payload_json }}
+        run: |
+          import json, os, socket, urllib.request
+          from urllib.parse import urlparse
+
+          def emit(ok, reason):
+            val = "true" if ok else "false"
+            clean = str(reason).replace("\n", " ")[:220]
+            print(f"[Watchdog] proceed={val} | {clean}")
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"proceed={val}\n")
+              fh.write(f"skip_reason={clean}\n")
+
+          def tcp_ok(host, port=443):
+            try:
+              with socket.create_connection((host, port), timeout=5):
+                return True
+            except OSError:
+              return False
+
+          if not (os.environ.get("MT5_LOGIN") and os.environ.get("MT5_PASSWORD") and os.environ.get("MT5_SERVER")):
+            emit(False, "Missing MT5_LOGIN, MT5_PASSWORD, or MT5_SERVER secrets")
+            raise SystemExit(0)
+
+          payload = {}
+          raw_d = os.environ.get("DISPATCH_PAYLOAD_JSON", "").strip()
+          raw_m = os.environ.get("MANUAL_PAYLOAD_JSON", "").strip()
+          try:
+            if raw_d and raw_d not in ("null", "{}"):
+              outer = json.loads(raw_d)
+              payload = json.loads(outer["payload_json"]) if isinstance(outer, dict) and outer.get("payload_json") else outer
+            elif raw_m:
+              payload = json.loads(raw_m)
+          except Exception:
+            payload = {}
+
+          action = str(payload.get("event_action") or "OPEN").upper()
+          if action == "OPEN":
+            sym = str(payload.get("symbol") or "").strip()
+            lot = float(payload.get("lot_size") or 0)
+            sl = float(payload.get("stop_loss") or 0)
+            tp = float(payload.get("take_profit") or 0)
+            if not sym or lot <= 0 or sl <= 0 or tp <= 0:
+              emit(False, f"Invalid or unprotected OPEN payload (sym={sym}, lot={lot}, sl={sl}, tp={tp})")
+              raise SystemExit(0)
+
+          cb = os.environ.get("AURORA_CALLBACK_URL", "")
+          if cb and action not in ("CLOSE", "CLOSE_ALL"):
+            p = urlparse(cb)
+            try:
+              req = urllib.request.Request(f"{p.scheme}://{p.netloc}/api/health", headers={"User-Agent": "AuroraWatchdog/1.0"})
+              with urllib.request.urlopen(req, timeout=8) as r:
+                if r.status >= 500:
+                  emit(False, f"AuroraTrade health HTTP {r.status}")
+                  raise SystemExit(0)
+            except Exception as e:
+              emit(False, f"AuroraTrade health unreachable: {e}")
+              raise SystemExit(0)
+
+          if not (tcp_ok("ws.derivws.com") or tcp_ok("api.deriv.com") or tcp_ok("download.mql5.com")):
+            emit(False, "Deriv broker network unreachable from runner")
+            raise SystemExit(0)
+
+          emit(True, f"Watchdog OK for {action} — launching Windows MT5 executor")
+
+  execute-deriv-mt5-demo:
+    name: Execute on Deriv MT5 (Fast Direct Windows Runner)
+    needs: watchdog-preflight
+    if: ${{ always() && (needs.watchdog-preflight.result == 'skipped' || needs.watchdog-preflight.outputs.proceed == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore cached Python MT5 virtualenv (exact Python patch key)
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\mt5_venv
+          key: mt5-py-${{ runner.os }}-${{ steps.setup-py.outputs.python-version }}-5.0.6231
+
+      - name: Verify or self-heal Python MT5 virtualenv
+        shell: pwsh
+        run: |
+          $venvPy = "C:\mt5_venv\Scripts\python.exe"
+          $venvOk = $false
+          if (Test-Path $venvPy) {
+            try {
+              & $venvPy -c "import MetaTrader5; print(MetaTrader5.__version__)"
+              if ($LASTEXITCODE -eq 0) { $venvOk = $true }
+            } catch {
+              $venvOk = $false
+            }
+          }
+          if ($venvOk) {
+            Write-Host "Cached C:\mt5_venv verified healthy."
+            exit 0
+          }
+          Write-Host "Creating/rebuilding C:\mt5_venv with MetaTrader5..."
+          if (Test-Path "C:\mt5_venv") { Remove-Item "C:\mt5_venv" -Recurse -Force -ErrorAction SilentlyContinue }
+          python -m venv C:\mt5_venv
+          & C:\mt5_venv\Scripts\pip.exe install --quiet --disable-pip-version-check MetaTrader5==5.0.6231
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Pinned MetaTrader5==5.0.6231 install failed; installing latest MetaTrader5 wheel..."
+            & C:\mt5_venv\Scripts\pip.exe install --quiet --disable-pip-version-check MetaTrader5
+          }
+          & $venvPy -c "import MetaTrader5; print('Installed MetaTrader5', MetaTrader5.__version__)"
+
+      - name: Restore cached Deriv MT5 terminal (avoids download.mql5.com timeouts)
+        id: mt5-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\MT5
+          key: deriv-mt5-portable-v4-${{ runner.os }}
+          restore-keys: |
+            deriv-mt5-portable-v4-
+            deriv-mt5-portable-v3-
+            deriv-mt5-portable-v2-
+
+      - name: Restore cached Headway / Universal MT5 terminal
+        id: mt5-headway-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\MT5_HEADWAY
+          key: headway-mt5-portable-v1-${{ runner.os }}
+          restore-keys: |
+            headway-mt5-portable-v1-
+
+      - name: Verify or install Broker MT5 terminal (/portable) with multi-mirror retry
+        shell: pwsh
+        env:
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $brokerProfile = "DERIV"
+          $effectiveServer = if ($env:MT5_SERVER) { ($env:MT5_SERVER).Trim() } else { "" }
+          try {
+            if ($env:DISPATCH_PAYLOAD_JSON) {
+              $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
+              $inner = if ($outer.payload_json) { $outer.payload_json | ConvertFrom-Json } else { $outer }
+              if ($inner.broker_profile) { $brokerProfile = ([string]$inner.broker_profile).ToUpper().Trim() }
+              $srvOvr = [string]$inner.mt5_server_override
+              if ($srvOvr -match '^[A-Za-z0-9._\-\s]{3,64}$') { $effectiveServer = $srvOvr.Trim() }
+            }
+          } catch {}
+          $isHeadway = ($brokerProfile -eq "HEADWAY") -or ($effectiveServer -match "Headway|trade-hw")
+          $targetDir = if ($isHeadway) { "C:\MT5_HEADWAY" } else { "C:\MT5" }
+          $termExe = "$targetDir\terminal64.exe"
+          "MT5_TERMINAL_PATH=$termExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AURORA_BROKER_PROFILE=$(if ($isHeadway) { 'HEADWAY' } else { $brokerProfile })" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (Test-Path $termExe) {
+            Write-Host "MT5 terminal64.exe verified in $targetDir (cache hit)."
+            exit 0
+          }
+          $installer = if ($isHeadway) { "C:\mt5setup_headway.exe" } else { "C:\deriv5setup.exe" }
+          $mirrors = if ($isHeadway) {
+            @(
+              "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
+              "https://download.terminal.free/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+            )
+          } else {
+            @(
+              "https://download.mql5.com/cdn/web/deriv.com.limited/mt5/deriv5setup.exe",
+              "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
+              "https://download.terminal.free/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+            )
+          }
+          $downloaded = $false
+          foreach ($url in $mirrors) {
+            Write-Host "Attempting MT5 installer download from $url ..."
+            & curl.exe -fSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 25 --max-time 90 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o $installer $url
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $installer) -and ((Get-Item $installer).Length -gt 200000)) {
+              Write-Host "Downloaded MT5 installer cleanly from $url ($((Get-Item $installer).Length) bytes)."
+              $downloaded = $true
+              break
+            }
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing -TimeoutSec 45
+              if ((Test-Path $installer) -and ((Get-Item $installer).Length -gt 200000)) {
+                Write-Host "Downloaded MT5 installer via Invoke-WebRequest from $url."
+                $downloaded = $true
+                break
+              }
+            } catch {
+              Write-Warning "Mirror failed ($url): $($_.Exception.Message)"
+            }
+          }
+          if (-not $downloaded) {
+            Write-Error "All MT5 installer mirrors failed to respond. Retry shortly or verify GitHub runner outbound network."
+            exit 1
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList '/auto', "/path:$targetDir" -PassThru
+          for ($w = 0; $w -lt 150; $w++) {
+            Start-Sleep -Seconds 1
+            if ($proc.HasExited) { break }
+            if ((Test-Path $termExe) -and ((Get-Item $termExe).Length -gt 5000000)) {
+              Start-Sleep -Seconds 5
+              break
+            }
+          }
+          if (-not $proc.HasExited) {
+            Write-Warning "Installer still running after terminal64.exe appeared; stopping installer process cleanly."
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path $termExe)) {
+            Write-Error "MT5 terminal64.exe not found in $targetDir after install"
+            exit 1
+          }
+          Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
+
+      - name: Launch MT5 terminal & fast-poll broker sync
+        shell: pwsh
+        env:
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+        run: |
+          if (-not $env:MT5_LOGIN -or -not $env:MT5_PASSWORD -or -not $env:MT5_SERVER) {
+            Write-Error "Missing MT5_LOGIN, MT5_PASSWORD, or MT5_SERVER secrets."
+            exit 1
+          }
+          $effectiveLogin = ($env:MT5_LOGIN).Trim()
+          $effectiveServer = ($env:MT5_SERVER).Trim()
+          $termExe = if ($env:MT5_TERMINAL_PATH) { $env:MT5_TERMINAL_PATH } else { "C:\MT5\terminal64.exe" }
+          $termDir = Split-Path -Path $termExe -Parent
+          try {
+            if ($env:DISPATCH_PAYLOAD_JSON) {
+              $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
+              $inner = if ($outer.payload_json) { $outer.payload_json | ConvertFrom-Json } else { $outer }
+              $ovr = [string]$inner.mt5_login_override
+              if ($ovr -match '^\d{4,16}$') {
+                $effectiveLogin = $ovr
+                Write-Host "Using configured MT5 login override: $effectiveLogin."
+              }
+              $srvOvr = [string]$inner.mt5_server_override
+              if ($srvOvr -match '^[A-Za-z0-9._\-\s]{3,64}$') {
+                $effectiveServer = $srvOvr.Trim()
+                Write-Host "Using configured MT5 server override: $effectiveServer."
+              }
+            }
+          } catch {}
+          $iniLines = @(
+            "[Common]",
+            "Login=$effectiveLogin",
+            "Password=$($env:MT5_PASSWORD)",
+            "Server=$effectiveServer",
+            "KeepPrivate=1",
+            "NewsEnable=0",
+            "[Experts]",
+            "Enabled=1",
+            "AllowLiveTrading=1",
+            "AllowDllImport=0"
+          )
+          Set-Content -Path "C:\mt5_login.ini" -Value ($iniLines -join "`r`n") -Encoding ASCII
+          Start-Process -FilePath $termExe -ArgumentList "/portable", "/config:C:\mt5_login.ini"
+          $synced = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            Start-Sleep -Seconds 1
+            $log = Get-ChildItem "$termDir\logs\2*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($log) {
+              $txt = Get-Content $log.FullName -Raw -ErrorAction SilentlyContinue
+              if ($txt -match "terminal synchronized with") {
+                Write-Host "MT5 synchronized ($effectiveServer) in $($i + 1)s."
+                $synced = $true
+                break
+              }
+            }
+          }
+          if (-not $synced) { Write-Host "Proceeding after sync wait; Python mt5.login() will verify." }
+          Start-Sleep -Seconds 2
+
+      - name: Execute Aurora Trade RR+ Order & Send Authenticated Callback
+        id: mt5-exec
+        shell: pwsh
+        env:
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          MT5_TERMINAL_PATH: C:\MT5\terminal64.exe
+          BRIDGE_CALLBACK_TOKEN: ${{ secrets.BRIDGE_CALLBACK_TOKEN }}
+          AURORA_CALLBACK_URL: https://trade.eunknowntech.com/api/broker/github/callback
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          MANUAL_PAYLOAD_JSON: ${{ github.event.inputs.trade_payload_json }}
+          MANUAL_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          if (Test-Path "C:\mt5_venv\Scripts\python.exe") {
+            & C:\mt5_venv\Scripts\python.exe aurora_mt5_executor.py
+          } else {
+            python aurora_mt5_executor.py
+          }
+
+      - name: Report workflow setup/execution failure back to Aurora Trade immediately
+        if: failure()
+        shell: pwsh
+        env:
+          BRIDGE_CALLBACK_TOKEN: ${{ secrets.BRIDGE_CALLBACK_TOKEN }}
+          AURORA_CALLBACK_URL: https://trade.eunknowntech.com/api/broker/github/callback
+          IDEMPOTENCY_KEY: ${{ github.event.client_payload.idempotency_key || format('ghrun_{0}', github.run_id) }}
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          SYMBOL_NAME: ${{ github.event.client_payload.symbol || 'ACCOUNT_SYNC' }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $cbToken = ($env:BRIDGE_CALLBACK_TOKEN -replace '[\r\n\0]', '').Trim()
+          if (-not $cbToken) { exit 0 }
+          $resolvedKey = $env:IDEMPOTENCY_KEY
+          try {
+            if ($env:DISPATCH_PAYLOAD_JSON) {
+              $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
+              if ($outer.payload_json) {
+                $inner = $outer.payload_json | ConvertFrom-Json
+                if ($inner.idempotency_key) { $resolvedKey = [string]$inner.idempotency_key }
+              } elseif ($outer.idempotency_key) {
+                $resolvedKey = [string]$outer.idempotency_key
+              }
+            }
+          } catch {}
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $payload = @{
+            idempotency_key = $resolvedKey
+            status = "BROKER_REJECTED"
+            symbol = $env:SYMBOL_NAME
+            broker_message = "GitHub Actions runner failed before MT5 callback (Run #$($env:GITHUB_RUN_ID)). Inspect logs: $runUrl"
+          } | ConvertTo-Json -Compress
+          try {
+            Invoke-RestMethod -Method Post -Uri $env:AURORA_CALLBACK_URL -Headers @{ "X-Bridge-Callback-Token" = $cbToken; "User-Agent" = "AuroraMT5FailureReporter/1.0" } -ContentType "application/json" -Body $payload -TimeoutSec 20
+          } catch {
+            Write-Warning "Failure callback dispatch error: $($_.Exception.Message)"
+          }
+
+      - name: Cleanup temporary MT5 login config & terminal
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item "C:\mt5_login.ini" -Force -ErrorAction SilentlyContinue
+          Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
